@@ -1210,8 +1210,13 @@ class SubsystemSuperNodeTest(EngineTestCase):
         self.assertEqual(data["subsystems"]["core_transform"]["topology"], "ring")
         self.assertFalse(data["subsystems"]["core_transform"]["ready"])
         self.assertEqual(data["config"]["preset"], "standard")
-        for snippet in ("layoutSelect", "进入子系统", "buildStarLayout", "buildRingLayout"):
+        for snippet in ("进入子系统", "buildGridLayout"):
             self.assertIn(snippet, page)
+        self.assertNotIn("layoutSelect", page)
+        from arch_engine import layout as arch_layout
+        if arch_layout.available():
+            self.assertIn("core_transform", data["layouts"])
+            self.assertIn("", data["layouts"])
 
     def test_folded_star_subsystem_resolves_provenance_and_blocks_premature_skeleton(self) -> None:
         # Codex P1 regression: folding a star inside a pipeline with a 2-node solid prefix

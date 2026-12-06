@@ -15,6 +15,7 @@ from .graph import (
     _container_skeleton, _container_topology, _container_warnings, _find_walking_skeleton,
     _is_super_ready, _iter_all_nodes, _next_focus_hole, _node_state, _topological_order,
 )
+from . import layout as _layout
 from .records import (
     _active_facts, _fact_line, _grave_line, _is_global, _read_records, _records_enabled,
 )
@@ -96,6 +97,11 @@ def op_export_ui(out_path: str = "") -> str:
     else:
         payload["ground_truth"] = _md_bullets(GROUND_TRUTH_FILE)
         payload["graveyard"] = _md_bullets(GRAVEYARD_FILE)
+    note = ""
+    if _layout.available():
+        payload["layouts"] = _layout.compute(graph)
+    else:
+        note = "\n未安装 numpy：看板沿用浏览器内的泳道布局。pip install numpy 后重新导出可得到全局优化布局。"
     data = (
         json.dumps(payload, ensure_ascii=False)
         .replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
@@ -104,4 +110,4 @@ def op_export_ui(out_path: str = "") -> str:
     tokens = {"__ARCH_TITLE__": html.escape(seed[:40]), "__ARCH_DATA__": data}
     html_content = re.sub(r"__ARCH_(?:TITLE|DATA)__", lambda m: tokens[m.group(0)], template)
     target.write_text(html_content, encoding="utf-8")
-    return f"已成功导出多拓扑交互式架构看板 HTML 至：{target}"
+    return f"已成功导出交互式架构看板 HTML 至：{target}{note}"

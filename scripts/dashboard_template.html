@@ -165,6 +165,7 @@
   .edge.pending { stroke: var(--amber-line); stroke-dasharray: 6 5; stroke-width: 2.2; }
   .edge.foglink { stroke: var(--fog-line); stroke-dasharray: 5 5; stroke-width: 2; }
   .edge.boundarylink { stroke: var(--muted); stroke-dasharray: 4 4; stroke-width: 1.8; }
+  .edge.dep { stroke: var(--muted); stroke-dasharray: 3 4; stroke-width: 1.4; opacity: .45; }
   .edge.hot { stroke: var(--accent); stroke-width: 3.1; stroke-dasharray: none; }
   .edge.dim, .edot.dim { opacity: .2; }
   .edot { fill: var(--coral); stroke: var(--line); stroke-width: 1.5; }
@@ -327,12 +328,6 @@
     <input id="search" type="search" placeholder="搜索节点" autocomplete="off" aria-label="搜索节点">
     <span class="count" id="searchCount"></span><kbd>/</kbd>
   </label>
-  <select class="sel" id="layoutSelect" title="切换拓扑布局模式" aria-label="布局模式">
-    <option value="auto">布局：自动</option>
-    <option value="pipeline">布局：泳道</option>
-    <option value="star">布局：星形</option>
-    <option value="ring">布局：环形</option>
-  </select>
   <button class="btn" id="btnFog" type="button" aria-pressed="true" title="显示/隐藏储备区节点">储备区</button>
   <button class="btn" id="btnContracts" type="button" aria-pressed="false" title="在连线上显示全部契约">契约</button>
   <button class="btn" id="btnTheme" type="button" title="切换亮/暗主题">◐</button>
@@ -469,7 +464,6 @@
   // ------------------------------------------------------- mutable view state
   var state = {
     scopeStack: [],      // array of super_node IDs from outermost to current
-    layoutPref: 'auto',  // auto | pipeline | star | ring
     selected: null,
     query: '',
     showFog: true,
@@ -605,7 +599,7 @@
     var pPred = new Map(), pSucc = new Map();
     active.forEach(function (n) { pPred.set(n.id, []); pSucc.set(n.id, []); });
     aEdges.forEach(function (e) {
-      if (e.kind === 'feedback' || e.from === e.to) return;
+      if (e.kind === 'feedback' || e.dep || e.from === e.to) return;
       pSucc.get(e.from).push(e.to);
       pPred.get(e.to).push(e.from);
     });
@@ -674,7 +668,7 @@
     }
     var routeOf = new Map();
     aEdges.forEach(function (e) {
-      if (e.kind === 'feedback' || e.from === e.to) return;
+      if (e.kind === 'feedback' || e.dep || e.from === e.to) return;
       var cu = rank.get(e.from), cv = rank.get(e.to);
       if (cv - cu > 1) {
         var prev = e.from, chain = [];
@@ -785,200 +779,221 @@
     return { guides: [] };
   }
 
-  // Order spokes around the hub so that spokes linked to each other (directly,
-  // or through a shared outer node) sit next to each other: their links then
-  // run along the rim instead of cutting across the hub. Greedy chain grown
-  // from both ends: always add the unplaced spoke most connected to either end
-  // of the chain; ties go to the same stage, then overall connectedness, then
-  // stage order.
-  function orderSpokes(spokes, outer) {
-    var base = spokes.slice().sort(function (a, b) { return String(a.stage || '').localeCompare(String(b.stage || '')); });
-    if (base.length < 3) return base;
-    var idx = new Map(base.map(function (n, i) { return [n.id, i]; }));
-    var wt = base.map(function () { return base.map(function () { return 0; }); });
-    function add(a, b, v) { if (a === b || !idx.has(a) || !idx.has(b)) return; wt[idx.get(a)][idx.get(b)] += v; wt[idx.get(b)][idx.get(a)] += v; }
-    aEdges.forEach(function (e) { add(e.from, e.to, 1); });
-    var outerIds = new Set(outer.map(function (n) { return n.id; }));
-    var viaOuter = new Map();
-    aEdges.forEach(function (e) {
-      var o = outerIds.has(e.from) ? e.from : (outerIds.has(e.to) ? e.to : null);
-      var sp = o === e.from ? e.to : e.from;
-      if (!o || !idx.has(sp)) return;
-      if (!viaOuter.has(o)) viaOuter.set(o, []);
-      viaOuter.get(o).push(sp);
+  // Grid layout computed at export (arch_engine/layout.py): every node has a cell,
+  // every edge a route through the channels between cells. Column widths and row
+  // heights come from the measured node sizes, so boxes never overlap; channels
+  // widen to fit the tracks of the edges that share them.
+  var gridPts = new Map();   // 'from\u0000to' -> pixel points of a routed edge
+  var gridBus = null;        // grid layout: where subsystem boundary links meet
+  var gridLabels = new Map(); // grid layout: 'from\u0000to' -> where its contract label sits
+  var CHIP_FONT = '600 10.5px ' + FONT;
+  function chipW(t) { return Math.min(CHIP_MAX, textW(t, CHIP_FONT) + 18); }
+  var FRAME_SIDE = 26, FRAME_TOP = 32, FRAME_BOTTOM = 34, FRAME_GAP = 44, CHIP_MAX = 240, CHIP_LINES = 5;
+  var TRACK = 6;
+  function buildGridLayout(bPorts, G) {
+    var cells = {}, cols = 0, rows = 0, spill = 0;
+    active.forEach(function (n) {
+      var c = G.cells && G.cells[n.id];
+      if (c) { cells[n.id] = [c[0], c[1]]; cols = Math.max(cols, c[0] + 1); rows = Math.max(rows, c[1] + 1); }
     });
-    viaOuter.forEach(function (list) {
-      for (var i = 0; i < list.length; i++) for (var j = i + 1; j < list.length; j++) add(list[i], list[j], 0.5);
-    });
-    var total = wt.map(function (row) { return row.reduce(function (s, v) { return s + v; }, 0); });
-    if (!total.some(function (t) { return t > 0; })) return base;
-    function lexGreater(k1, k2) {
-      for (var t = 0; t < k1.length; t++) if (k1[t] !== k2[t]) return k1[t] > k2[t];
-      return false;
-    }
-    var placed = [], left = new Set(base.map(function (_, i) { return i; }));
-    var start = 0;
-    left.forEach(function (i) { if (total[i] > total[start]) start = i; });
-    placed.push(start); left.delete(start);
-    function sameStage(a, b) { return String(base[a].stage || '') === String(base[b].stage || '') ? 1 : 0; }
-    while (left.size) {
-      var head = placed[0], tail = placed[placed.length - 1], best = -1, bestKey = null, atHead = false;
-      left.forEach(function (i) {
-        var toAll = placed.reduce(function (s, p) { return s + wt[p][i]; }, 0);
-        // Tail first, so a tie keeps the plain forward order.
-        [[tail, false], [head, true]].forEach(function (end) {
-          var key = [wt[end[0]][i], sameStage(end[0], i), toAll, -i];
-          if (!bestKey || lexGreater(key, bestKey)) { best = i; bestKey = key; atHead = end[1]; }
-        });
+    active.forEach(function (n) { if (!cells[n.id]) cells[n.id] = [spill++, rows]; });
+    if (spill) { rows += 1; cols = Math.max(cols, spill); }
+
+    // Widest track used in each channel, per axis.
+    var trackX = {}, trackY = {};
+    (G.routes || []).forEach(function (r) {
+      r.pts.forEach(function (p) {
+        if (p[0] % 2) trackX[p[0]] = Math.max(trackX[p[0]] || 0, Math.abs(p[2]));
+        if (p[1] % 2) trackY[p[1]] = Math.max(trackY[p[1]] || 0, Math.abs(p[3]));
       });
-      if (atHead) placed.unshift(best); else placed.push(best);
-      left.delete(best);
-    }
-    return placed.map(function (i) { return base[i]; });
-  }
-
-  function buildStarLayout(hasSeed, bPorts) {
-    // Hub at center, direct spokes on inner ring, secondary leaves on outer ring.
-    var hub = active.find(function (n) { return n.role === 'hub'; });
-    if (!hub && active.length) {
-      hub = active.slice().sort(function (a, b) {
-        var da = (predA.get(a.id).length + succA.get(a.id).length);
-        var db = (predA.get(b.id).length + succA.get(b.id).length);
-        return db - da;
-      })[0];
-    }
-    var guides = [];
-    if (!hub) return { guides: guides };
-
-    var hw = nodeWidth(hub), hh = 56;
-    boxes.set(hub.id, { x: -hw / 2, y: -hh / 2, w: hw, h: hh });
-    mainPath = [hub.id];
-
-    var nbrSet = new Set();
-    aEdges.forEach(function (e) {
-      if (e.from === hub.id && e.to !== hub.id) nbrSet.add(e.to);
-      if (e.to === hub.id && e.from !== hub.id) nbrSet.add(e.from);
     });
-    var spokes = active.filter(function (n) { return n.id !== hub.id && nbrSet.has(n.id); });
-    var outer = active.filter(function (n) { return n.id !== hub.id && !nbrSet.has(n.id); });
-    spokes = orderSpokes(spokes, outer);
+    var colW = [], rowH = [];
+    for (var c = 0; c < cols; c++) colW.push(80);
+    for (var r = 0; r < rows; r++) rowH.push(NODE_H);
+    active.forEach(function (n) {
+      n._w = nodeWidth(n);
+      var cr = cells[n.id];
+      colW[cr[0]] = Math.max(colW[cr[0]], n._w);
+      rowH[cr[1]] = Math.max(rowH[cr[1]], n.role === 'hub' ? 56 : NODE_H);
+    });
+    // Extra room a channel must have: needX / needY keyed by odd lattice index.
+    var needX = {}, needY = {};
+    function need(m, k, v) { m[k] = Math.max(m[k] || 0, v); }
 
-    var r1 = Math.max(255, spokes.length * 46);
-    guides.push({ cx: 0, cy: 0, rx: r1 + 40, ry: r1 * 0.78 + 18 });
-    var angleOf = new Map();
-    spokes.forEach(function (n, i) {
-      var ang = -Math.PI / 2 + (2 * Math.PI * i) / Math.max(1, spokes.length);
-      angleOf.set(n.id, ang);
-      var w = nodeWidth(n), cx = Math.cos(ang) * (r1 + 40), cy = Math.sin(ang) * (r1 * 0.78 + 18);
-      boxes.set(n.id, { x: cx - w / 2, y: cy - NODE_H / 2, w: w, h: NODE_H });
+    // Stage frames sitting next to each other get both frame margins plus a gap.
+    var span = {};
+    active.forEach(function (n) {
+      var st = String(n.stage || '').trim(), cr = cells[n.id];
+      if (!st) return;
+      var sp = span[st] || (span[st] = { c0: cr[0], c1: cr[0], r0: cr[1], r1: cr[1] });
+      sp.c0 = Math.min(sp.c0, cr[0]); sp.c1 = Math.max(sp.c1, cr[0]);
+      sp.r0 = Math.min(sp.r0, cr[1]); sp.r1 = Math.max(sp.r1, cr[1]);
+    });
+    var spans = Object.keys(span).map(function (k) { return span[k]; });
+    spans.forEach(function (a) {
+      spans.forEach(function (b) {
+        if (a === b) return;
+        if (b.r0 === a.r1 + 1 && a.c0 <= b.c1 && b.c0 <= a.c1) need(needY, 2 * a.r1 + 1, FRAME_TOP + FRAME_BOTTOM + FRAME_GAP);
+        if (b.c0 === a.c1 + 1 && a.r0 <= b.r1 && b.r0 <= a.r1) need(needX, 2 * a.c1 + 1, 2 * FRAME_SIDE + FRAME_GAP);
+      });
     });
 
-    var r2 = r1 + 195;
-    fanOut(outer, angleOf, r2 + 40, r2 * 0.78);
+    // Contract labels: pick a spot on each route and make its channel wide enough to show the label whole.
+    var contractOf = {};
+    aEdges.forEach(function (e) { if (e.contract && e.contract !== 'TBD') contractOf[e.from + '\u0000' + e.to] = e.contract; });
+    var labelAt = [];
+    (G.routes || []).forEach(function (r) {
+      var text = contractOf[r.from + '\u0000' + r.to];
+      if (!text || !cells[r.from] || !cells[r.to]) return;
+      var tw = textW(text, CHIP_FONT) + 18;
+      var lines = Math.min(CHIP_LINES, Math.ceil(tw / (CHIP_MAX - 18)));
+      var w = Math.min(CHIP_MAX, tw), h = lines * 14 + 10;
+      var a = cells[r.from], b = cells[r.to];
+      var L = [[2 * a[0], 2 * a[1], 0, 0]].concat(r.pts, [[2 * b[0], 2 * b[1], 0, 0]]);
+      var pick = null, rank = -1;
+      for (var i = 0; i + 1 < L.length; i++) {
+        var p = L[i], q = L[i + 1], cand = null, rk;
+        if (p[1] === q[1]) {
+          var lo = Math.min(p[0], q[0]), hi = Math.max(p[0], q[0]);
+          if (p[1] % 2 && hi - lo >= 2) { cand = { x2: (lo + hi) / 2, y2: p[1], ox: 0, oy: p[3] }; rk = 30 + hi - lo; }
+          else if (p[1] % 2 === 0) {
+            var odd = [];
+            for (var k = lo + 1; k < hi; k++) if (k % 2) odd.push(k);
+            if (odd.length) { cand = { x2: odd[(odd.length - 1) >> 1], y2: p[1], ox: 0, oy: p[3], wide: true }; rk = 20; }
+          } else { cand = { x2: (lo + hi) / 2, y2: p[1], ox: 0, oy: p[3] }; rk = 1; }
+        } else {
+          var lo2 = Math.min(p[1], q[1]), hi2 = Math.max(p[1], q[1]), ys = [];
+          for (var k2 = lo2; k2 <= hi2; k2++) if (k2 % 2) ys.push(k2);
+          if (ys.length) { cand = { x2: p[0], y2: ys[(ys.length - 1) >> 1], ox: p[2], oy: 0, tall: true }; rk = 10; }
+        }
+        if (cand && rk > rank) { pick = cand; rank = rk; }
+      }
+      if (!pick) return;
+      if (pick.wide) need(needX, pick.x2, w + 28);
+      if (pick.tall || pick.y2 % 2) need(needY, pick.y2, h + 26);
+      pick.key = r.from + '\u0000' + r.to; pick.w = w; pick.h = h; pick.L = L; pick.rank = rank;
+      labelAt.push(pick);
+    });
 
-    var leftX = -(outer.length ? r2 : r1) - 290;
-    var rightX = (outer.length ? r2 : r1) + 200;
-    if (hasSeed) {
-      var sw = nodeWidth(null, 'seed');
-      boxes.set('__seed__', { x: leftX - sw / 2, y: -SEED_H / 2, w: sw, h: SEED_H });
+    function chan(t, base, extra) { return Math.max(base, 2 * (t || 0) * TRACK + 44, extra || 0); }
+    function cx(k) { return chan(trackX[k], 96, needX[k]); }
+    function cy(k) { return chan(trackY[k], 64, needY[k]); }
+    var colX = [], x = cx(-1);
+    for (c = 0; c < cols; c++) { colX.push(x); x += colW[c] + cx(2 * c + 1); }
+    var rowY = [], y = cy(-1);
+    for (r = 0; r < rows; r++) { rowY.push(y); y += rowH[r] + cy(2 * r + 1); }
+    function mapX(x2) {
+      if (x2 % 2 === 0) return colX[x2 / 2] + colW[x2 / 2] / 2;
+      var k = (x2 - 1) / 2;
+      return k < 0 ? colX[0] - cx(-1) / 2 : colX[k] + colW[k] + cx(x2) / 2;
     }
+    function mapY(y2) {
+      if (y2 % 2 === 0) return rowY[y2 / 2] + rowH[y2 / 2] / 2;
+      var k = (y2 - 1) / 2;
+      return k < 0 ? rowY[0] - cy(-1) / 2 : rowY[k] + rowH[k] + cy(y2) / 2;
+    }
+    function mapAny(v, f) { return v === Math.floor(v) ? f(v) : (f(Math.floor(v)) + f(Math.ceil(v))) / 2; }
+    active.forEach(function (n) {
+      var cr = cells[n.id], nh = n.role === 'hub' ? 56 : NODE_H;
+      boxes.set(n.id, { x: mapX(2 * cr[0]) - n._w / 2, y: mapY(2 * cr[1]) - nh / 2, w: n._w, h: nh });
+    });
+    // Labels: start at the chosen spot, then slide along the route until clear of boxes and earlier labels.
+    gridLabels = new Map();
+    var placed = [];
+    function clash(x0, y0, w, h) {
+      var hit = false;
+      boxes.forEach(function (b) { if (x0 < b.x + b.w + 4 && b.x - 4 < x0 + w && y0 < b.y + b.h + 4 && b.y - 4 < y0 + h) hit = true; });
+      return hit || placed.some(function (q) { return x0 < q.x + q.w + 6 && q.x - 6 < x0 + w && y0 < q.y + q.h + 6 && q.y - 6 < y0 + h; });
+    }
+    labelAt.sort(function (a, b) { return b.rank - a.rank; }).forEach(function (l) {
+      var px = l.L.map(function (p) { return { x: mapX(p[0]) + p[2] * TRACK, y: mapY(p[1]) + p[3] * TRACK }; });
+      var tries = [{ x: mapAny(l.x2, mapX) + l.ox * TRACK, y: mapAny(l.y2, mapY) + l.oy * TRACK }];
+      for (var i = 0; i + 1 < px.length; i++) {
+        for (var t = 1; t < 8; t++) tries.push({ x: px[i].x + (px[i + 1].x - px[i].x) * t / 8, y: px[i].y + (px[i + 1].y - px[i].y) * t / 8 });
+      }
+      var at = tries.find(function (c) { return !clash(c.x - l.w / 2, c.y - l.h / 2, l.w, l.h); }) || tries[0];
+      placed.push({ x: at.x - l.w / 2, y: at.y - l.h / 2, w: l.w, h: l.h });
+      gridLabels.set(l.key, { x: at.x, y: at.y, w: l.w });
+    });
+
+    function port(b, side) {
+      if (side === 'r') return { x: b.x + b.w, y: b.y + b.h / 2 };
+      if (side === 'l') return { x: b.x, y: b.y + b.h / 2 };
+      if (side === 't') return { x: b.x + b.w / 2, y: b.y };
+      return { x: b.x + b.w / 2, y: b.y + b.h };
+    }
+    gridPts = new Map();
+    (G.routes || []).forEach(function (r) {
+      var a = boxes.get(r.from), b = boxes.get(r.to);
+      if (!a || !b) return;
+      var pts = [port(a, r.src)];
+      r.pts.forEach(function (p) { pts.push({ x: mapX(p[0]) + p[2] * TRACK, y: mapY(p[1]) + p[3] * TRACK }); });
+      pts.push(port(b, r.dst));
+      gridPts.set(r.from + '\u0000' + r.to, pts);
+    });
+
+    // Boundary ports of a subsystem: inputs on the left, outputs on the right.
+    var midY = (rowY[0] + y) / 2;
+    // The stub between a port and its bus is long enough to carry the port's contract label.
+    function stub(list) {
+      var m = 0;
+      list.forEach(function (p) { if (p.contract && p.contract !== 'TBD') m = Math.max(m, chipW(p.contract)); });
+      return m ? m + 28 : 20;
+    }
+    var sIn = stub(bPorts.in), sOut = stub(bPorts.out);
     bPorts.in.forEach(function (p, i) {
       var w = nodeWidth(p, 'boundary');
-      boxes.set(p.id, { x: leftX - w / 2, y: (i - (bPorts.in.length - 1) / 2) * 76 - 22, w: w, h: 44 });
+      boxes.set(p.id, { x: -20 - sIn - w, y: midY + (i - (bPorts.in.length - 1) / 2) * 76 - 22, w: w, h: 44 });
     });
     bPorts.out.forEach(function (p, i) {
       var w = nodeWidth(p, 'boundary');
-      boxes.set(p.id, { x: rightX, y: (i - (bPorts.out.length - 1) / 2) * 76 - 22, w: w, h: 44 });
+      boxes.set(p.id, { x: x + 20 + sOut, y: midY + (i - (bPorts.out.length - 1) / 2) * 76 - 22, w: w, h: 44 });
     });
-    return { guides: guides };
+    // Boundary links meet on one bus per side instead of a port-by-node fan.
+    var occ = {};
+    active.forEach(function (n) { occ[cells[n.id].join(',')] = true; });
+    function clearRow(cr, step) {
+      for (var c = cr[0] + step; c >= 0 && c < cols; c += step) if (occ[c + ',' + cr[1]]) return false;
+      return true;
+    }
+    gridBus = {
+      inX: -20, outX: x + 20, shift: function (dx, dy) { this.inX += dx; this.outX += dx; this.dy = dy; }, dy: 0,
+      enter: function (id) {
+        var b = boxes.get(id), cr = cells[id];
+        if (!b || !cr) return null;
+        var cy = b.y + b.h / 2;
+        if (clearRow(cr, -1)) return [{ x: this.inX, y: cy }, { x: b.x, y: cy }];
+        var ch = mapY(2 * cr[1] - 1) + this.dy, cx = b.x + b.w / 2;
+        return [{ x: this.inX, y: ch }, { x: cx, y: ch }, { x: cx, y: b.y }];
+      },
+      leave: function (id) {
+        var b = boxes.get(id), cr = cells[id];
+        if (!b || !cr) return null;
+        var cy = b.y + b.h / 2;
+        if (clearRow(cr, 1)) return [{ x: b.x + b.w, y: cy }, { x: this.outX, y: cy }];
+        var ch = mapY(2 * cr[1] - 1) + this.dy, cx = b.x + b.w / 2;
+        return [{ x: cx, y: b.y }, { x: cx, y: ch }, { x: this.outX, y: ch }];
+      },
+    };
+    mainPath = (skeleton || []).slice();
+    return { guides: [] };
   }
 
-  // Place off-circle nodes on an outer ellipse next to the circle node they
-  // attach to. Siblings that share a parent spread into a fan around the
-  // parent's angle instead of stacking on one ray.
-  function fanOut(list, angleOf, ox, oy) {
-    var groupsByAng = new Map(), orderKeys = [];
-    list.forEach(function (n, i) {
-      var ang = null;
-      aEdges.forEach(function (e) {
-        if (ang !== null) return;
-        if (e.to === n.id && angleOf.has(e.from)) ang = angleOf.get(e.from);
-        else if (e.from === n.id && angleOf.has(e.to)) ang = angleOf.get(e.to);
-      });
-      if (ang === null) ang = -Math.PI / 2 + (2 * Math.PI * i) / Math.max(1, list.length);
-      var k = ang.toFixed(4);
-      if (!groupsByAng.has(k)) { groupsByAng.set(k, { ang: ang, members: [] }); orderKeys.push(k); }
-      groupsByAng.get(k).members.push(n);
-    });
-    var r = (ox + oy) / 2;
-    orderKeys.forEach(function (k) {
-      var g = groupsByAng.get(k), m = g.members.length;
-      var step = Math.min(0.5, (NODE_H + 70) / r);   // ~120px of arc between siblings
-      g.members.forEach(function (n, j) {
-        var a = g.ang + (j - (m - 1) / 2) * step;
-        var w = nodeWidth(n), cx = Math.cos(a) * ox, cy = Math.sin(a) * oy;
-        angleOf.set(n.id, a);
-        boxes.set(n.id, { x: cx - w / 2, y: cy - NODE_H / 2, w: w, h: NODE_H });
-      });
-    });
-  }
-
-  function buildRingLayout(hasSeed, bPorts) {
-    var guides = [];
-    if (!active.length) return { guides: guides };
-
-    // Order primary ring starting from entry role (or first active node).
-    var anchor = active.find(function (n) { return n.role === 'entry'; }) || active[0];
-    var ringOrder = [], seen = new Set();
-    var pAdj = new Map();
-    active.forEach(function (n) { pAdj.set(n.id, []); });
-    aEdges.forEach(function (e) { pAdj.get(e.from).push(e.to); });
-
-    // Prefer walking along primary edges first, then all edges.
-    var cur = anchor.id;
-    while (cur && !seen.has(cur)) {
-      seen.add(cur); ringOrder.push(cur);
-      var nxt = aEdges.filter(function (e) { return e.from === cur && e.kind !== 'feedback' && !seen.has(e.to); })[0];
-      if (!nxt) nxt = aEdges.filter(function (e) { return e.from === cur && !seen.has(e.to); })[0];
-      cur = nxt ? nxt.to : null;
+  // Orthogonal path through the points, corners rounded.
+  function orthoPath(pts) {
+    var d = 'M' + pts[0].x + ',' + pts[0].y, len = 0;
+    for (var i = 1; i < pts.length; i++) {
+      var p = pts[i - 1], q = pts[i];
+      len += Math.abs(q.x - p.x) + Math.abs(q.y - p.y);
+      if (i === pts.length - 1) { d += ' L' + q.x + ',' + q.y; break; }
+      var n = pts[i + 1];
+      var r1 = Math.min(10, (Math.abs(q.x - p.x) + Math.abs(q.y - p.y)) / 2);
+      var r2 = Math.min(10, (Math.abs(n.x - q.x) + Math.abs(n.y - q.y)) / 2);
+      var rr = Math.min(r1, r2);
+      var ux = Math.sign(q.x - p.x), uy = Math.sign(q.y - p.y), vx = Math.sign(n.x - q.x), vy = Math.sign(n.y - q.y);
+      d += ' L' + (q.x - ux * rr) + ',' + (q.y - uy * rr) + ' Q' + q.x + ',' + q.y + ' ' + (q.x + vx * rr) + ',' + (q.y + vy * rr);
     }
-    var sideNodes = active.filter(function (n) { return !seen.has(n.id); });
-    // If ring has < 2 nodes, put all active nodes on the ring.
-    if (ringOrder.length < 2) {
-      ringOrder = active.map(function (n) { return n.id; });
-      sideNodes = [];
-    }
-    mainPath = ringOrder.slice();
-
-    var rx = Math.max(250, ringOrder.length * 64);
-    var ry = Math.max(170, ringOrder.length * 42);
-    guides.push({ cx: 0, cy: 0, rx: rx, ry: ry });
-    var angleOf = new Map();
-    ringOrder.forEach(function (id, i) {
-      var ang = -Math.PI / 2 + (2 * Math.PI * i) / ringOrder.length;
-      angleOf.set(id, ang);
-      var n = byId.get(id), w = nodeWidth(n);
-      var cx = Math.cos(ang) * rx, cy = Math.sin(ang) * ry;
-      boxes.set(id, { x: cx - w / 2, y: cy - NODE_H / 2, w: w, h: NODE_H });
-    });
-
-    fanOut(sideNodes, angleOf, rx + 230, ry + 165);
-
-    var leftX = -(rx + (sideNodes.length ? 300 : 190));
-    var rightX = rx + (sideNodes.length ? 260 : 170);
-    if (hasSeed) {
-      var sw = nodeWidth(null, 'seed');
-      boxes.set('__seed__', { x: leftX - sw / 2, y: -SEED_H / 2, w: sw, h: SEED_H });
-    }
-    bPorts.in.forEach(function (p, i) {
-      var w = nodeWidth(p, 'boundary');
-      boxes.set(p.id, { x: leftX - w / 2, y: (i - (bPorts.in.length - 1) / 2) * 76 - 22, w: w, h: 44 });
-    });
-    bPorts.out.forEach(function (p, i) {
-      var w = nodeWidth(p, 'boundary');
-      boxes.set(p.id, { x: rightX, y: (i - (bPorts.out.length - 1) / 2) * 76 - 22, w: w, h: 44 });
-    });
-    return { guides: guides };
+    return { d: d, gap: Math.max(120, len * 0.5) };
   }
 
   // Constrained overlap repulsion, run once after a layout. Only boxes that
@@ -991,7 +1006,7 @@
     var main = new Set(mainPath);
     // pinned never move; main-path nodes move only when the other one is pinned too.
     var pinned = new Set(['__seed__']);
-    if (curLayout === 'pipeline' || curLayout === 'star') mainPath.forEach(function (id) { pinned.add(id); });
+    if (curLayout === 'pipeline') mainPath.forEach(function (id) { pinned.add(id); });
     var GX = 26, GY = 20;
     function ctr(b) { return { x: b.x + b.w / 2, y: b.y + b.h / 2 }; }
     for (var iter = 0; iter < 40; iter++) {
@@ -1063,7 +1078,7 @@
       };
     }
     if (curLayout !== 'pipeline') {
-      var bend = opts.reversePair ? 32 : (opts.feedback ? 46 : (curLayout === 'ring' ? 28 : 0));
+      var bend = opts.reversePair ? 32 : (opts.feedback ? 46 : 0);
       return curvedBetween(a, b, bend);
     }
     if (opts.reversePair) {
@@ -1120,7 +1135,8 @@
 
     var subMeta = scopeId ? (SUBSYSTEMS[scopeId] || {}) : null;
     curTopology = (subMeta && subMeta.topology) || curContainer.topology || (DATA && DATA.topology) || 'pipeline';
-    curLayout = state.layoutPref === 'auto' ? curTopology : state.layoutPref;
+    var gridData = DATA && DATA.layouts ? DATA.layouts[scopeId || ''] : null;
+    curLayout = gridData ? 'grid' : 'pipeline';
 
     var rawNodes = (curContainer.children || curContainer.nodes || []).filter(function (n) { return n && n.id != null; });
     nodes = rawNodes.map(function (n) { var c = {}; for (var k in n) c[k] = n[k]; c.id = String(n.id); return c; });
@@ -1129,7 +1145,7 @@
     var rawEdges = (curContainer.inner_edges || curContainer.edges || []);
     edges = rawEdges.filter(function (e) { return e && byId.has(String(e.from)) && byId.has(String(e.to)); })
       .map(function (e) {
-        return { from: String(e.from), to: String(e.to), contract: e.contract == null ? '' : String(e.contract), kind: e.kind || 'primary' };
+        return { from: String(e.from), to: String(e.to), contract: e.contract == null ? '' : String(e.contract), kind: e.kind || 'primary', dep: !!e.dep };
       });
 
     active = nodes.filter(function (n) { return !isFog(n); });
@@ -1183,15 +1199,13 @@
     // and ring layouts it would steal a slot on the circle (the title pill above
     // already carries it).
     var hasSeed = !scopeId && !!seedText && curLayout === 'pipeline';
-    var layoutRes = curLayout === 'star'
-      ? buildStarLayout(hasSeed, bPorts)
-      : curLayout === 'ring'
-        ? buildRingLayout(hasSeed, bPorts)
-        : buildPipelineLayout(hasSeed, bPorts);
-    relaxOverlaps();
+    gridPts = new Map();
+    gridLabels = new Map();
+    var layoutRes = curLayout === 'grid' ? buildGridLayout(bPorts, gridData) : buildPipelineLayout(hasSeed, bPorts);
+    if (curLayout !== 'grid') relaxOverlaps();
 
-    // Stage groups (in pipeline mode, bounding box around each stage's active nodes)
-    if (curLayout === 'pipeline') {
+    // Stage groups: bounding box around each stage's active nodes
+    {
       var stageOrder = [], stageMembers = new Map();
       nodes.forEach(function (n) {
         var st = String(n.stage || '').trim();
@@ -1207,7 +1221,7 @@
         if (!isFinite(x0)) return;
         var fam = FAM[STAGE_FAMS[i % STAGE_FAMS.length]];
         var pillW = textW(st.toUpperCase(), '700 10.5px ' + MONO) + st.length * 0.63 + 22;
-        groups.push({ stage: st, fam: fam, x: x0 - 26, y: y0 - 32, w: x1 - x0 + 52, h: y1 - y0 + 66, pillW: pillW, members: mem });
+        groups.push({ stage: st, fam: fam, x: x0 - FRAME_SIDE, y: y0 - FRAME_TOP, w: x1 - x0 + 2 * FRAME_SIDE, h: y1 - y0 + FRAME_TOP + FRAME_BOTTOM, pillW: pillW, members: mem });
       });
     }
     var groupByStage = new Map(groups.map(function (g) { return [g.stage, g]; }));
@@ -1271,6 +1285,9 @@
     fogLinks.forEach(function (l) { l.ax += dx; if (l.ay != null) l.ay += dy; });
     layoutRes.guides.forEach(function (g) { g.cx += dx; g.cy += dy; });
     edgeRoutes.forEach(function (pts) { pts.forEach(function (pt) { pt.x += dx; pt.y += dy; }); });
+    gridPts.forEach(function (pts) { pts.forEach(function (pt) { pt.x += dx; pt.y += dy; }); });
+    if (curLayout === 'grid' && gridBus) gridBus.shift(dx, dy);
+    gridLabels.forEach(function (l) { l.x += dx; l.y += dy; });
     WORLD_W = maxX - minX + PAD * 2;
     WORLD_H = maxY - minY + PAD * 2;
 
@@ -1394,6 +1411,7 @@
     }
     function routeEdge(fromId, toId, opts) {
       opts = opts || {};
+      if (opts.grid) return orthoPath(opts.grid);
       var a = boxes.get(fromId), b = boxes.get(toId);
       var base = sidePath(a, b, opts);
       if (opts.feedback && curLayout === 'pipeline') return base;   // feedback lanes already run below everything
@@ -1431,14 +1449,14 @@
       var isFogLink = cls.indexOf('foglink') >= 0;
       var isBidir = meta && meta.kind === 'bidirectional';
       var isFeedback = meta && meta.kind === 'feedback';
-      var marker = isFogLink ? '' : (cls.indexOf('pending') >= 0 ? 'url(#arrow-pending)' : (isFeedback ? 'url(#arrow-feedback)' : 'url(#arrow)'));
+      var marker = (isFogLink || (meta && meta.noArrow)) ? '' : (cls.indexOf('pending') >= 0 ? 'url(#arrow-pending)' : (isFeedback ? 'url(#arrow-feedback)' : 'url(#arrow)'));
       if (marker) {
         p.setAttribute('marker-end', marker);
         if (isBidir) p.setAttribute('marker-start', marker);
       }
       svg.appendChild(p);
       var rec = { el: p, cls: cls, marker: marker, bidir: isBidir, feedback: isFeedback, dots: [], meta: meta, gap: path.gap, fog: isFogLink };
-      if (!isFogLink && cls.indexOf('boundarylink') < 0) {
+      if (!isFogLink && cls.indexOf('boundarylink') < 0 && !/\bdep\b/.test(cls)) {
         var len = p.getTotalLength();
         [Math.min(11, len * 0.2), Math.max(len - 20, len * 0.7)].forEach(function (at) {
           var pt = p.getPointAtLength(at);
@@ -1476,6 +1494,47 @@
     if (!entryIds.length && active.length) entryIds = [active[0].id];
     var exitIds = (curContainer.exit_children || []).filter(function (id) { return boxes.has(id); });
     if (!exitIds.length && active.length) exitIds = [active[active.length - 1].id];
+    if (curLayout === 'grid' && gridBus && (bPorts.in.length || bPorts.out.length)) {
+      var busLink = function (pts, meta) { addEdge(orthoPath(pts), 'boundarylink', meta); };
+      [['in', gridBus.inX, entryIds, gridBus.enter], ['out', gridBus.outX, exitIds, gridBus.leave]].forEach(function (side) {
+        var ports = bPorts[side[0]], bx = side[1];
+        if (!ports.length) return;
+        // A piece lights up with every node whose path runs through it: each port reaches each entry (or exit) via the bus.
+        var portIds = ports.map(function (p) { return p.id; });
+        var stops = [];   // where each port and each entry (or exit) meets the bus
+        ports.forEach(function (p) {
+          var b = boxes.get(p.id), py = b.y + b.h / 2;
+          stops.push({ y: py, id: p.id, port: true });
+          var edge = side[0] === 'in' ? b.x + b.w : b.x;
+          if (side[0] === 'in') busLink([{ x: edge, y: py }, { x: bx, y: py }], { from: p.id, to: entryIds[0], contract: p.contract, kind: 'primary', noArrow: true, rel: [p.id].concat(side[2]) });
+          else busLink([{ x: bx, y: py }, { x: edge, y: py }], { from: exitIds[0], to: p.id, contract: p.contract, kind: 'primary', rel: [p.id].concat(side[2]) });
+          if (p.contract && p.contract !== 'TBD') {
+            gridLabels.set(side[0] === 'in' ? p.id + '\u0000' + entryIds[0] : exitIds[0] + '\u0000' + p.id,
+              { x: (edge + bx) / 2, y: py, w: chipW(p.contract) });
+          }
+        });
+        side[2].forEach(function (id) {
+          var pts = side[3].call(gridBus, id);
+          if (!pts) return;
+          stops.push({ y: side[0] === 'in' ? pts[0].y : pts[pts.length - 1].y, id: id });
+          busLink(pts, side[0] === 'in' ? { from: ports[0].id, to: id, kind: 'primary', rel: portIds.concat(id) } : { from: id, to: ports[0].id, kind: 'primary', noArrow: true, rel: portIds.concat(id) });
+        });
+        // The bus is cut at every stop; a piece lights up only for port/node pairs whose run along the bus covers it.
+        var ys = stops.map(function (t) { return t.y; }).sort(function (a, b) { return a - b; })
+          .filter(function (v, i, a) { return i === 0 || v - a[i - 1] > 0.5; });
+        for (var k = 0; k + 1 < ys.length; k++) {
+          var lo = ys[k], hi = ys[k + 1], on = new Set();
+          stops.forEach(function (pt) {
+            if (!pt.port) return;
+            stops.forEach(function (nd) {
+              if (nd.port) return;
+              if (Math.min(pt.y, nd.y) <= lo + 0.5 && Math.max(pt.y, nd.y) >= hi - 0.5) { on.add(pt.id); on.add(nd.id); }
+            });
+          });
+          if (on.size) addEdge({ d: 'M' + bx + ',' + lo + ' L' + bx + ',' + hi, gap: 120 }, 'boundarylink', { kind: 'primary', noArrow: true, rel: Array.from(on) });
+        }
+      });
+    } else {
     bPorts.in.forEach(function (p) {
       entryIds.forEach(function (eid) {
         addEdge(routeEdge(p.id, eid), 'boundarylink', { from: p.id, to: eid, contract: p.contract, kind: 'primary' });
@@ -1486,6 +1545,7 @@
         addEdge(routeEdge(xid, p.id), 'boundarylink', { from: xid, to: p.id, contract: p.contract, kind: 'primary' });
       });
     });
+    }
 
     // Graph edges
     var pairSet = new Set(edges.map(function (e) { return e.from + '\u0000' + e.to; }));
@@ -1500,11 +1560,12 @@
       else if (skelEdges.has(key)) clsList.push('skeleton');
       if (e.kind === 'feedback') clsList.push('feedback');
       if (e.kind === 'bidirectional') clsList.push('bidir');
+      if (e.dep) clsList.push('dep');
       var hasReverse = pairSet.has(e.to + '\u0000' + e.from);
       var laneY = bandBottom + dy + 56 + (fbIdx * 36);
       if (e.kind === 'feedback') fbIdx++;
       addEdge(
-        routeEdge(e.from, e.to, { feedback: e.kind === 'feedback', reversePair: hasReverse, laneY: laneY, route: edgeRoutes.get(key) }),
+        routeEdge(e.from, e.to, { feedback: e.kind === 'feedback', reversePair: hasReverse, laneY: laneY, route: edgeRoutes.get(key), grid: gridPts.get(key) }),
         clsList.join(' '),
         e
       );
@@ -1588,9 +1649,18 @@
   }
 
   // ------------------------------------------------------- selection & chips
+  function touches(r, id) {
+    return !!(r.meta && id && (r.meta.from === id || r.meta.to === id || (r.meta.rel && r.meta.rel.indexOf(id) >= 0)));
+  }
   function neighbours(id) {
     var s = new Set([id]);
-    edgeEls.forEach(function (r) { if (r.meta && (r.meta.from === id || r.meta.to === id)) { s.add(r.meta.from); s.add(r.meta.to); } });
+    edgeEls.forEach(function (r) {
+      if (!touches(r, id)) return;
+      // On a bus, a node reaches the ports and a port reaches the nodes; siblings on the bus are not neighbours.
+      var port = function (x) { return x.indexOf('__b') === 0; };
+      if (r.meta.rel) r.meta.rel.forEach(function (x) { if (port(x) !== port(id)) s.add(x); });
+      else { s.add(r.meta.from); s.add(r.meta.to); }
+    });
     return s;
   }
   function visible(id) { var n = byId.get(id); return !n || state.showFog || !isFog(n); }
@@ -1599,13 +1669,15 @@
     chipsLayer.textContent = '';
     edgeEls.forEach(function (r) {
       if (r.fog || !r.meta || !r.meta.contract || r.meta.contract === 'TBD') return;
-      var hot = !!state.selected && (r.meta.from === state.selected || r.meta.to === state.selected);
+      var hot = touches(r, state.selected);
       if (!hot && !state.showContracts) return;
-      var len = r.el.getTotalLength(), pt = r.el.getPointAtLength(len / 2);
+      var at = gridLabels.get(r.meta.from + '\u0000' + r.meta.to), pt;
+      if (!at) { var len = r.el.getTotalLength(); pt = r.el.getPointAtLength(len / 2); }
       var chip = h('div', 'chip' + (hot ? ' hot' : '') + (r.feedback ? ' feedback' : ''), r.meta.contract);
       chip.title = r.meta.from + (r.bidir ? ' ↔ ' : ' → ') + r.meta.to + '\n' + r.meta.contract;
-      chip.style.left = pt.x + 'px'; chip.style.top = pt.y + 'px';
-      chip.style.maxWidth = Math.max(70, Math.min(170, r.gap - 10)) + 'px';
+      chip.style.left = (at ? at.x : pt.x) + 'px'; chip.style.top = (at ? at.y : pt.y) + 'px';
+      chip.style.maxWidth = (at ? at.w : Math.max(70, Math.min(170, r.gap - 10))) + 'px';
+      if (at) chip.style.webkitLineClamp = String(CHIP_LINES);
       chipsLayer.appendChild(chip);
     });
   }
@@ -1625,7 +1697,7 @@
       g.el.classList.toggle('dim', !on);
     });
     edgeEls.forEach(function (r) {
-      var hot = !!state.selected && r.meta && (r.meta.from === state.selected || r.meta.to === state.selected);
+      var hot = touches(r, state.selected);
       var dim = matches ? true : (!!state.selected && !hot);
       r.el.classList.toggle('hot', hot);
       r.el.classList.toggle('dim', dim && !hot);
@@ -2039,10 +2111,6 @@
     }
   });
 
-  document.getElementById('layoutSelect').addEventListener('change', function (e) {
-    state.layoutPref = e.target.value;
-    renderScope(true);
-  });
   document.getElementById('btnIn').addEventListener('click', function () { centerZoom(1.2); });
   document.getElementById('btnOut').addEventListener('click', function () { centerZoom(1 / 1.2); });
   document.getElementById('btnFit').addEventListener('click', fit);
