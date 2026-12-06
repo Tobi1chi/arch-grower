@@ -5,7 +5,7 @@
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Zero Dependency](https://img.shields.io/badge/dependencies-zero-brightgreen.svg)](#)
+[![Zero Required Dependency](https://img.shields.io/badge/required%20deps-zero-brightgreen.svg)](#-项目结构)
 [![Protocol: MCP](https://img.shields.io/badge/MCP-Compatible-purple.svg)](https://modelcontextprotocol.io/)
 [![Works With Antigravity / Claude Code / Cursor](https://img.shields.io/badge/AI%20Harness-Universal-orange.svg)](#)
 
@@ -187,7 +187,7 @@ arch export-ui   # → .arch/dashboard.html
 
 ## 📂 项目结构
 
-本项目保持**零第三方 Python 依赖（Zero External Dependencies）**，使用标准库即开即用；numpy 和 numba 只在 `export-ui` 计算全局布局时可选使用：
+推演引擎和 MCP 服务只用 Python 标准库，**不装任何第三方包即可使用**。唯一的可选依赖是看板全局布局用的 numpy 和 numba，装在运行 `arch_cli.py` 的那个 Python 里即可（`python3 -m pip install numpy numba`）；缺任一个时 `export-ui` 照常导出，只是退回浏览器内的泳道布局。
 
 ```text
 arch-grower/
@@ -197,7 +197,7 @@ arch-grower/
 │   ├── arch_cli.py          # CLI 入口：参数解析与命令分发（uv run --no-project scripts/arch_cli.py ...）
 │   ├── arch_mcp.py          # 标准 Stdio MCP (Model Context Protocol) 服务端
 │   ├── dashboard_template.html  # export-ui 使用的单文件看板模板（零外部依赖，离线可用）
-│   └── arch_engine/         # 纯标准库引擎，依赖自上而下单向
+│   └── arch_engine/         # 引擎模块，依赖自上而下单向；除 layout.py 外只用标准库
 │       ├── common.py        # 路径与上限、ArchEngineError、Shadow Git、graph.json 读写
 │       ├── graph.py         # 拓扑、折叠模块、最小闭环、连线溯源、节点状态、漂移检测
 │       ├── records.py       # records.json 存储、作用域、格式化与生成的 md
@@ -293,7 +293,13 @@ ln -s ~/.agents/skills/arch-grower ~/.gemini/config/skills/arch-grower
 
 ### 方式三：作为命令行 CLI 工具单机体验（推荐内嵌到 `.arch/scripts/`）
 
-本引擎零第三方依赖，推荐在初始化时用 `--embed`（或对已有项目运行一次 `bootstrap`）直接将脚本拷贝到项目 `.arch/scripts/` 下，此后直接用 `python3` 运行，无需 `uv run --no-project`：
+引擎本身不需要第三方包，推荐在初始化时用 `--embed`（或对已有项目运行一次 `bootstrap`）直接将脚本拷贝到项目 `.arch/scripts/` 下，此后直接用 `python3` 运行，无需 `uv run --no-project`。想让 `export-ui` 用全局布局，给这个 `python3` 装上 numpy 和 numba（用 `uv run --no-project` 时加 `--with numpy --with numba`）：
+
+```bash
+python3 -m pip install numpy numba   # 可选：看板全局布局
+```
+
+其余命令：
 
 ```bash
 # 1. 首次初始化并内嵌 CLI 到当前项目的 .arch/scripts/（默认 basic 模式：一条流水线）

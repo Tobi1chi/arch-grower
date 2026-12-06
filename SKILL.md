@@ -43,7 +43,7 @@ description: Progressive, autoregressive architecture facilitator. Use when star
 
 ### CLI 入口（推荐：项目内嵌 `.arch/scripts/`，直接 `python3` 运行）
 
-本引擎零第三方依赖，**推荐把脚本直接放进目标项目的 `.arch/scripts/` 下**，避免 `uv run --no-project` 以及跨目录沙箱权限问题：
+引擎不需要第三方包，**推荐把脚本直接放进目标项目的 `.arch/scripts/` 下**，避免 `uv run --no-project` 以及跨目录沙箱权限问题。看板全局布局可选用 numpy 和 numba（装在运行 `arch_cli.py` 的 Python 里）；缺失时 `export-ui` 的输出会提示，看板退回泳道布局：
 
 1. **首次初始化项目时**，用本技能 `SKILL.md` 同目录下的 `scripts/arch_cli.py` 一步内嵌并初始化：
    ```bash
