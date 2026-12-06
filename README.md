@@ -10,11 +10,11 @@
 [![Works With Antigravity / Claude Code / Cursor](https://img.shields.io/badge/AI%20Harness-Universal-orange.svg)](#)
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/dashboard-dark.png">
-  <img alt="arch-grower 导出的架构看板：一句话想法“拍照记账助手”推演 15 步后的架构图，包含 4 个阶段、5 节点最小闭环、2 个待定节点与 3 个储备需求" src="docs/images/dashboard-light.png">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/openpa-dark.png">
+  <img alt="arch-grower 导出的架构看板：个人助理项目 DSH-OpenPA 推演 123 步后的全局布局，16 个模块分在 6 个阶段框里，其中 8 个是可下钻的子系统，选中“主 PA”后高亮它的上下游连线与契约" src="docs/images/openpa-light.png">
 </picture>
 
-<sub>↑ 一句话想法“拍照记账助手”经过 15 步推演后，<code>arch export-ui</code> 导出的架构看板（<a href="#dashboard-example">示例详解</a>）。</sub>
+<sub>↑ <a href="https://github.com/Tobi1chi/DSH-OpenPA">DSH-OpenPA</a> 推演 123 步后，<code>arch export-ui</code> 导出的架构看板，选中“主 PA”（<a href="#dashboard-example">看板怎么读</a>）。</sub>
 
 ---
 
@@ -79,18 +79,23 @@ flowchart LR
 
 > “我想做个**拍照记账助手**：拍下小票自动识别金额和商户，分类入账，每月生成消费报表，超支了提醒我。”
 
-纯聊天写代码时，这类需求很容易一口气堆成一团：OCR、LLM、数据库、推送、多人账本混在同一轮对话里。用 arch-grower 推演 15 步后，执行 `arch export-ui` 得到的就是页首那张图（另有[亮色](docs/images/dashboard-light.png) / [暗色](docs/images/dashboard-dark.png)原图，以及可交互的[示例 HTML](docs/examples/expense-tracker-dashboard.html)：下载后用浏览器打开，离线可用）。
+纯聊天写代码时，这类需求很容易一口气堆成一团：OCR、LLM、数据库、推送、多人账本混在同一轮对话里。用 arch-grower 推演 15 步后，执行 `arch export-ui` 得到下面这张图（另有[亮色](docs/images/dashboard-light.png) / [暗色](docs/images/dashboard-dark.png)原图，以及可交互的[示例 HTML](docs/examples/expense-tracker-dashboard.html)：下载后用浏览器打开，离线可用）。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/dashboard-dark.png">
+  <img alt="一句话想法“拍照记账助手”推演 15 步后的架构看板，包含 4 个阶段、5 节点最小闭环、2 个待定节点与 3 个储备需求" src="docs/images/dashboard-light.png">
+</picture>
 
 **怎么读这张图**
 
 | 图上元素 | 含义 | 本例中的内容 |
 | :--- | :--- | :--- |
-| 黄色 `IDEA` 卡片 | `SEED.md` 中的一句话初始意图 | 拍照记账助手 |
+| 左上角标题 | 圆圈里是推演步数，后面是 `SEED.md` 中的一句话初始意图 | 15 · 拍照记账助手 |
 | 白色实线卡片 | 已确定节点（`solid`），左上角标签是节点类型 | 拍照上传 → 云 OCR 识别 → LLM 结构化抽取 → 自动分类 → 月度报表 |
 | 虚线彩色框 + 底部标签 | 同一 `--stage` 的节点归为一组 | S1 采集 / S2 理解 / S3 账本 / S4 洞察 |
 | 黄色斜纹 `?` 卡片 | 待定节点（`hole`），等待下一轮二选一 | 超支提醒（订阅推送还是打开时提示？）、识别纠错（低置信度是否强制人工确认？） |
 | 紫色斜纹 `+` 卡片 | 储备需求（`fog`），虚线挂在所属阶段下 | 银行流水导入、多人共享账本、桌面小组件 |
-| 分支与下挂节点 | 主干之外的分支，叶子节点挂在上游正下方 | SQLite 账本挂在自动分类下 |
+| 节点位置与直角连线 | 导出时全局摆放，尽量少交叉、少穿框、少逆向；图变化后沿用上次的位置 | 自动分类之后分叉：SQLite 账本在右，月度报表在上 |
 | 左上角绿色徽章 | 引擎找到的最小闭环（Walking Skeleton） | 拍照上传 → 云 OCR 识别 → LLM 结构化抽取 → 自动分类 → SQLite 账本，5 节点已贯通，可以交给子代理落地 |
 | 黄色“下一个决定”徽章 | 引擎建议下一轮先讨论的待定节点，点击跳转 | 超支提醒 |
 | 连线上的契约标签 | 选中节点时显示它上下游连线的契约；工具栏“契约”按钮可显示全部 | 自动分类 → 月度报表：带类别的交易记录 |
