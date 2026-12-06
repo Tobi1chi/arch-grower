@@ -98,6 +98,8 @@ flowchart LR
 
 画布支持拖拽平移、⌘/Ctrl + 滚轮缩放、`F` 适配视图；`/` 搜索节点，`←` `→` 沿连线走到上下游，`↑` `↓` 在同一阶段内切换，`Esc` 取消选择。选中节点后地址栏会带上 `#节点ID`，可以直接分享到某个节点（例如 [`#categorize`](docs/examples/expense-tracker-dashboard.html#categorize)）。工具栏可隐藏储备区、切换亮/暗主题（默认跟随系统）。看板是 `graph.json` 的只读快照，图变更后重新执行 `export-ui` 即可。
 
+装了 numpy 时，`export-ui` 用全局优化在格子上摆放节点（交叉、穿框、阶段混入、逆向线一起计分），连线走直角通道；格位存进 `.arch/layout.json`，图只改了一部分时从上次的格位出发，没动的节点基本不挪。没有 numpy 时看板退回浏览器内的泳道布局。
+
 <details>
 <summary>复现这张图的完整命令（15 步推演）</summary>
 
@@ -185,7 +187,7 @@ arch export-ui   # → .arch/dashboard.html
 
 ## 📂 项目结构
 
-本项目保持**零第三方 Python 依赖（Zero External Dependencies）**，使用标准库即开即用：
+本项目保持**零第三方 Python 依赖（Zero External Dependencies）**，使用标准库即开即用；numpy 只在 `export-ui` 计算全局布局时可选使用：
 
 ```text
 arch-grower/
@@ -205,7 +207,8 @@ arch-grower/
 │       ├── graph_ops.py     # 节点与连线操作（init / collapse / add-node / commit-node / reset-node 等）
 │       ├── fold_ops.py      # fold / unfold
 │       ├── record_ops.py    # verify、待办项、rescope、legacy、config、ground
-│       └── dashboard.py     # export-ui 看板导出
+│       ├── dashboard.py     # export-ui 看板导出
+│       └── layout.py        # 看板全局布局：格子摆放 + 直角走线（可选 numpy，结果存 .arch/layout.json）
 ├── tests/
 │   └── test_arch_cli.py     # 标准库 unittest 回归测试：uv run --no-project python -m unittest discover -s tests
 ├── docs/
@@ -322,7 +325,7 @@ arch focus --in core_transform
 # 6. 查看或调整项目模式与 preset 护栏（如 max_chain_len / max_active_holes）
 arch config --max-chain-len 6
 
-# 7. 导出多拓扑交互式架构看板 HTML（支持泳道/星形/环形切换与双击子系统下钻）
+# 7. 导出交互式架构看板 HTML（全局优化布局、阶段框、双击子系统下钻）
 arch export-ui
 ```
 

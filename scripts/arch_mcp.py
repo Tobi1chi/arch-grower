@@ -546,7 +546,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "arch_export_ui",
-        "description": "导出单文件多拓扑交互式架构看板 HTML（支持泳道 / 星形 / 环形布局切换与子系统下钻），离线可用。",
+        "description": "导出单文件交互式架构看板 HTML（全局优化布局、阶段框、子系统下钻），离线可用。",
         "inputSchema": {
             "type": "object",
             "properties": {
