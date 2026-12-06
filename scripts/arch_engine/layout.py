@@ -13,7 +13,7 @@ edit never reshuffles the picture.
 
 Coordinates are grid units: a node sits at cell (c, r); route points use doubled coordinates
 (even = cell centre line, odd = channel between cells). The dashboard turns them into pixels from
-the measured node sizes. Needs numpy; without it export-ui keeps the dashboard's own layout.
+the measured node sizes. Needs numpy and numba; without them export-ui keeps the dashboard's own layout.
 """
 
 import hashlib
@@ -21,6 +21,7 @@ import heapq
 import json
 import math
 import random
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple
 
 from .common import ARCH_DIR
@@ -36,12 +37,17 @@ SEED = 7
 
 try:
     import numpy as np
-except ImportError:     # pragma: no cover - exercised only where numpy is missing
-    np = None
+    from numba import njit
+except ImportError:     # pragma: no cover - exercised only where numpy or numba is missing
+    np = njit = None
+
+
+def _jit(f):
+    return njit(cache=True, nogil=True)(f) if njit else f
 
 
 def available() -> bool:
-    return np is not None
+    return njit is not None
 
 
 def _text_w(s: str) -> float:
@@ -66,121 +72,168 @@ def _fingerprint(nodes, edges) -> str:
 
 
 # --------------------------------------------------------------------------- scoring
-class _Score:
-    """Objective over straight edges between cell centres, rescored locally after each move."""
-
-    def __init__(self, nodes, edges, cw):
-        ix = {n["id"]: i for i, n in enumerate(nodes)}
-        self.n, self.m = len(nodes), len(edges)
-        self.U = np.array([ix[e["from"]] for e in edges], dtype=np.int64)
-        self.V = np.array([ix[e["to"]] for e in edges], dtype=np.int64)
-        self.flow = np.array([e.get("kind", "primary") != "feedback" and not e.get("dep") for e in edges], bool)
-        self.hw = np.array([(_text_w(n.get("label") or n["id"]) + 70) / 2 - 3 for n in nodes])
-        self.hh = np.full(self.n, 25.0 - 3)
-        self.cw, self.ch = float(cw), float(ROW_PX)
-        self.inc = [np.nonzero((self.U == i) | (self.V == i))[0] for i in range(self.n)]
-        U, V = self.U, self.V
-        self.share = (U[:, None] == U[None]) | (U[:, None] == V[None]) | (V[:, None] == U[None]) | (V[:, None] == V[None])
-        self.endm = np.zeros((self.m, self.n), bool)
-        self.endm[np.arange(self.m), U] = True
-        self.endm[np.arange(self.m), V] = True
-        self.t = np.linspace(0.12, 0.88, 9)
-        stages = []
-        for n in nodes:
-            s = (n.get("stage") or "").strip()
-            if s and s not in stages:
-                stages.append(s)
-        st = [(n.get("stage") or "").strip() for n in nodes]
-        self.stage_masks = [np.array([x == s for x in st]) for s in stages] if len(stages) > 1 else []
-        self.anchor_x = self.anchor_y = None
-
-    @staticmethod
-    def _orient(px, py, qx, qy, rx, ry):
-        return np.sign((qx - px) * (ry - py) - (qy - py) * (rx - px))
-
-    def local(self, gx, gy, movers) -> float:
-        """The part of the objective that depends on the given nodes."""
-        X, Y = gx * self.cw, gy * self.ch
-        A = np.unique(np.concatenate([self.inc[i] for i in movers])) if movers else np.array([], np.int64)
-        c = 0.0
-        if len(A):
-            ax, ay, bx, by = X[self.U[A]], Y[self.U[A]], X[self.V[A]], Y[self.V[A]]
-            Ax, Ay, Bx, By = X[self.U], Y[self.U], X[self.V], Y[self.V]
-            o = self._orient
-            M = ((o(ax[:, None], ay[:, None], bx[:, None], by[:, None], Ax, Ay) *
-                  o(ax[:, None], ay[:, None], bx[:, None], by[:, None], Bx, By) < 0) &
-                 (o(Ax, Ay, Bx, By, ax[:, None], ay[:, None]) *
-                  o(Ax, Ay, Bx, By, bx[:, None], by[:, None]) < 0) & ~self.share[A])
-            c += W_CROSS * (M.sum() - M[:, A].sum() / 2)
-            sx = ax[:, None] + (bx - ax)[:, None] * self.t
-            sy = ay[:, None] + (by - ay)[:, None] * self.t
-            hit = ((np.abs(sx[:, :, None] - X) < self.hw) & (np.abs(sy[:, :, None] - Y) < self.hh)).any(1) & ~self.endm[A]
-            c += W_THROUGH * hit.sum()
-            c += W_LEN * np.hypot(bx - ax, by - ay).sum() / self.cw
-            c += W_BACK * ((gx[self.V[A]] <= gx[self.U[A]]) & self.flow[A]).sum()
-        others = np.ones(self.m, bool)
-        others[A] = False
-        if others.any():
-            Ax, Ay, Bx, By = X[self.U[others]], Y[self.U[others]], X[self.V[others]], Y[self.V[others]]
-            sx = Ax[:, None] + (Bx - Ax)[:, None] * self.t
-            sy = Ay[:, None] + (By - Ay)[:, None] * self.t
-            for i in movers:
-                hit = ((np.abs(sx - X[i]) < self.hw[i]) & (np.abs(sy - Y[i]) < self.hh[i])).any(1) & ~self.endm[others, i]
-                c += W_THROUGH * hit.sum()
-        if self.anchor_x is not None:
-            for i in movers:
-                if not np.isnan(self.anchor_x[i]):
-                    c += W_ANCHOR * (abs(gx[i] - self.anchor_x[i]) + abs(gy[i] - self.anchor_y[i]))
-        return float(c)
-
-    def stages(self, gx, gy) -> float:
-        c = 0
-        for m in self.stage_masks:
-            x0, x1, y0, y1 = gx[m].min(), gx[m].max(), gy[m].min(), gy[m].max()
-            c += ((gx >= x0) & (gx <= x1) & (gy >= y0) & (gy <= y1) & ~m).sum()
-        return W_INTRUDE * float(c)
-
-    def total(self, gx, gy) -> float:
-        # Every edge's own terms once, plus stage frames; used only to compare restarts.
-        return self.local(gx, gy, list(range(self.n))) + self.stages(gx, gy)
+# Compiled loops: one step of the search costs a few microseconds. Graph data travels as one tuple G:
+# (U, V, flow, half widths, cw, ch, incidence pointers, incidence edges, stage ids, stage count,
+#  anchor x, anchor y).
+HH = 25.0 - 3           # half height of a node box in scoring pixels
+SAMPLES = 9             # points tested along an edge for passing through a box, t = 0.12 .. 0.88
 
 
-def _anneal(score: _Score, gx, gy, cols, rows, iters, t0, rnd) -> Tuple[float, Any, Any]:
-    n = score.n
-    occ = {(int(gx[i]), int(gy[i])): i for i in range(n)}
-    st = score.stages(gx, gy)
-    cur = 0.0           # objective relative to the start; only differences matter
-    best = (cur, gx.copy(), gy.copy())
+@_jit
+def _sign(v):
+    return 1.0 if v > 0 else (-1.0 if v < 0 else 0.0)
+
+
+@_jit
+def _crosses(ax, ay, bx, by, cx, cy, dx, dy):
+    d1 = _sign((bx - ax) * (cy - ay) - (by - ay) * (cx - ax))
+    d2 = _sign((bx - ax) * (dy - ay) - (by - ay) * (dx - ax))
+    d3 = _sign((dx - cx) * (ay - cy) - (dy - cy) * (ax - cx))
+    d4 = _sign((dx - cx) * (by - cy) - (dy - cy) * (bx - cx))
+    return d1 * d2 < 0 and d3 * d4 < 0
+
+
+@_jit
+def _through(ax, ay, bx, by, x, y, hw):
+    for s in range(SAMPLES):
+        t = 0.12 + 0.76 * s / (SAMPLES - 1)
+        if abs(ax + (bx - ax) * t - x) < hw and abs(ay + (by - ay) * t - y) < HH:
+            return True
+    return False
+
+
+@_jit
+def _local(gx, gy, movers, G, inA):
+    """The part of the objective that depends on the given nodes (inA: zeroed scratch, one slot per edge)."""
+    U, V, flow, hw, cw, ch, ip, ie, sid, S, anx, any_ = G
+    n, m = gx.shape[0], U.shape[0]
+    A = np.empty(m, np.int64)
+    k = 0
+    for i in movers:
+        for p in range(ip[i], ip[i + 1]):
+            if not inA[ie[p]]:
+                inA[ie[p]] = True
+                A[k] = ie[p]
+                k += 1
+    c = 0.0
+    for q in range(k):
+        a = A[q]
+        u, v = U[a], V[a]
+        ax, ay, bx, by = gx[u] * cw, gy[u] * ch, gx[v] * cw, gy[v] * ch
+        for e in range(m):
+            if inA[e] and e <= a:        # a pair of moved edges is counted once
+                continue
+            if U[e] == u or U[e] == v or V[e] == u or V[e] == v:
+                continue
+            if _crosses(ax, ay, bx, by, gx[U[e]] * cw, gy[U[e]] * ch, gx[V[e]] * cw, gy[V[e]] * ch):
+                c += W_CROSS
+        for j in range(n):
+            if j != u and j != v and _through(ax, ay, bx, by, gx[j] * cw, gy[j] * ch, hw[j]):
+                c += W_THROUGH
+        c += W_LEN * math.hypot(bx - ax, by - ay) / cw
+        if flow[a] and gx[v] <= gx[u]:
+            c += W_BACK
+    for e in range(m):
+        if inA[e]:
+            continue
+        ax, ay, bx, by = gx[U[e]] * cw, gy[U[e]] * ch, gx[V[e]] * cw, gy[V[e]] * ch
+        for i in movers:
+            if _through(ax, ay, bx, by, gx[i] * cw, gy[i] * ch, hw[i]):
+                c += W_THROUGH
+    for i in movers:
+        if not math.isnan(anx[i]):
+            c += W_ANCHOR * (abs(gx[i] - anx[i]) + abs(gy[i] - any_[i]))
+    for q in range(k):
+        inA[A[q]] = False
+    return c
+
+
+@_jit
+def _stages(gx, gy, G):
+    """Nodes sitting inside another stage's bounding box."""
+    sid, S = G[8], G[9]
+    if S < 2:
+        return 0.0
+    c = 0
+    for s in range(S):
+        x0 = y0 = np.inf
+        x1 = y1 = -np.inf
+        for i in range(gx.shape[0]):
+            if sid[i] == s:
+                x0, x1 = min(x0, gx[i]), max(x1, gx[i])
+                y0, y1 = min(y0, gy[i]), max(y1, gy[i])
+        for i in range(gx.shape[0]):
+            if sid[i] != s and x0 <= gx[i] <= x1 and y0 <= gy[i] <= y1:
+                c += 1
+    return W_INTRUDE * c
+
+
+@_jit
+def _total(gx, gy, G):
+    return _local(gx, gy, np.arange(gx.shape[0]), G, np.zeros(G[0].shape[0], np.bool_)) + _stages(gx, gy, G)
+
+
+@_jit
+def _anneal(gx, gy, cols, rows, iters, t0, seed, G):
+    """Move a node to a random cell (swapping with its occupant); keep the best layout seen."""
+    np.random.seed(seed)
+    n = gx.shape[0]
+    occ = np.full(cols * rows, -1, np.int64)
+    for i in range(n):
+        occ[int(gy[i]) * cols + int(gx[i])] = i
+    inA = np.zeros(G[0].shape[0], np.bool_)
+    mv = np.empty(2, np.int64)
+    st = _stages(gx, gy, G)
+    cur = best = 0.0          # objective relative to the start; only differences matter
+    bx, by = gx.copy(), gy.copy()
     for it in range(iters):
         T = t0 * (0.02 / t0) ** (it / iters)
-        i = rnd.randrange(n)
-        cell = (rnd.randrange(cols), rnd.randrange(rows))
-        old = (int(gx[i]), int(gy[i]))
-        if cell == old:
+        i = np.random.randint(0, n)
+        c, r = np.random.randint(0, cols), np.random.randint(0, rows)
+        ox, oy = int(gx[i]), int(gy[i])
+        if c == ox and r == oy:
             continue
-        j = occ.get(cell)
-        movers = [i] if j is None else [i, j]
-        before = score.local(gx, gy, movers)
-        gx[i], gy[i] = cell
-        if j is not None:
-            gx[j], gy[j] = old
-        st_new = score.stages(gx, gy) if score.stage_masks else 0.0
-        delta = score.local(gx, gy, movers) - before + st_new - st
-        if delta <= 0 or rnd.random() < math.exp(-delta / T):
+        j = occ[r * cols + c]
+        mv[0], mv[1] = i, j
+        movers = mv[:1] if j < 0 else mv[:2]
+        before = _local(gx, gy, movers, G, inA)
+        gx[i], gy[i] = c, r
+        if j >= 0:
+            gx[j], gy[j] = ox, oy
+        st_new = _stages(gx, gy, G)
+        delta = _local(gx, gy, movers, G, inA) - before + st_new - st
+        if delta <= 0 or np.random.random() < math.exp(-delta / T):
             cur += delta
             st = st_new
-            occ[cell] = i
-            if j is not None:
-                occ[old] = j
-            else:
-                del occ[old]
-            if cur < best[0] - 1e-9:
-                best = (cur, gx.copy(), gy.copy())
+            occ[r * cols + c], occ[oy * cols + ox] = i, j
+            if cur < best - 1e-9:
+                best = cur
+                bx[:] = gx
+                by[:] = gy
         else:
-            gx[i], gy[i] = old
-            if j is not None:
-                gx[j], gy[j] = cell
-    return best
+            gx[i], gy[i] = ox, oy
+            if j >= 0:
+                gx[j], gy[j] = c, r
+    return bx, by
+
+
+def _graph(nodes, edges, anchors):
+    ix = {x["id"]: i for i, x in enumerate(nodes)}
+    n = len(nodes)
+    U = np.array([ix[e["from"]] for e in edges], np.int64)
+    V = np.array([ix[e["to"]] for e in edges], np.int64)
+    flow = np.array([e.get("kind", "primary") != "feedback" and not e.get("dep") for e in edges], np.bool_)
+    hw = np.array([(_text_w(x.get("label") or x["id"]) + 70) / 2 - 3 for x in nodes], float)
+    cw = max(_text_w(x.get("label") or x["id"]) + 70 for x in nodes) + COL_GAP_PX
+    inc = [[k for k in range(len(edges)) if i in (U[k], V[k])] for i in range(n)]
+    ip = np.cumsum([0] + [len(x) for x in inc]).astype(np.int64)
+    ie = np.array([k for x in inc for k in x], np.int64)
+    names = [(x.get("stage") or "").strip() for x in nodes]
+    stages = [s for k, s in enumerate(names) if s and s not in names[:k]]
+    sid = np.array([stages.index(s) if s else -1 for s in names], np.int64)
+    anx = np.array([a[0] for a in anchors], float)
+    any_ = np.array([a[1] for a in anchors], float)
+    return (U, V, flow, hw, float(cw), float(ROW_PX), ip, ie, sid, len(stages), anx, any_)
 
 
 def _compact(gx, gy) -> Tuple[List[int], List[int]]:
@@ -195,8 +248,6 @@ def place(nodes, edges, prev: Optional[Dict[str, List[int]]] = None) -> Dict[str
     ids = [x["id"] for x in nodes]
     if n == 1:
         return {ids[0]: [0, 0]}
-    cw = max(_text_w(x.get("label") or x["id"]) + 70 for x in nodes) + COL_GAP_PX
-    score = _Score(nodes, edges, cw)
     rnd = random.Random(SEED)
     known = [v for v in ids if prev and v in prev]
     if known:
@@ -214,24 +265,27 @@ def place(nodes, edges, prev: Optional[Dict[str, List[int]]] = None) -> Dict[str
                        key=lambda p: (abs(p[0] - c0[0]) + abs(p[1] - c0[1]), p))
             cell[v] = free
             taken.add(free)
+        G = _graph(nodes, edges, [cell[v] if v in known else (np.nan, np.nan) for v in ids])
         gx = np.array([cell[v][0] for v in ids], float)
         gy = np.array([cell[v][1] for v in ids], float)
-        score.anchor_x = np.array([cell[v][0] if v in known else np.nan for v in ids], float)
-        score.anchor_y = np.array([cell[v][1] if v in known else np.nan for v in ids], float)
-        _, gx, gy = _anneal(score, gx, gy, cols, rows, 150 * n + 1000, 0.6, rnd)
+        gx, gy = _anneal(gx, gy, cols, rows, 150 * n + 1000, 0.6, SEED, G)
     else:
         cols = max(3, math.ceil(math.sqrt(n * 2.2)) + 1)
         rows = max(2, math.ceil(n / cols * 1.8) + 1)
-        best = None
-        for _ in range(3):
-            cells = rnd.sample([(c, r) for c in range(cols) for r in range(rows)], n)
-            gx = np.array([c for c, _ in cells], float)
-            gy = np.array([r for _, r in cells], float)
-            _, bx, by = _anneal(score, gx, gy, cols, rows, 500 * n + 3000, 4.0, rnd)
-            t = score.total(bx, by)
-            if best is None or t < best[0]:
-                best = (t, bx, by)
-        _, gx, gy = best
+        G = _graph(nodes, edges, [(np.nan, np.nan)] * n)
+        # Steps grow with the nodes and the cells they can go to; a small container needs one run.
+        restarts = 3 if n > 5 else 1
+        iters = 1500 * n + 300 * cols * rows
+        starts = [rnd.sample([(c, r) for c in range(cols) for r in range(rows)], n) for _ in range(restarts)]
+
+        def run(k):
+            gx = np.array([c for c, _ in starts[k]], float)
+            gy = np.array([r for _, r in starts[k]], float)
+            bx, by = _anneal(gx, gy, cols, rows, iters, 4.0, SEED + k, G)
+            return _total(bx, by, G), k, bx, by
+
+        with ThreadPoolExecutor() as pool:      # the compiled search releases the GIL
+            _, _, gx, gy = min(pool.map(run, range(restarts)), key=lambda x: x[:2])
     cx, cy = _compact(gx, gy)
     return {v: [cx[i], cy[i]] for i, v in enumerate(ids)}
 
@@ -341,16 +395,19 @@ def compute(graph) -> Dict[str, Any]:
     """Layouts for the root and every subsystem; reuses or warm-starts from .arch/layout.json and saves it."""
     stored = _read()
     old = stored.get("containers", {})
-    result: Dict[str, Any] = {}
-    for key, c in _containers(graph):
+
+    def lay(item):
+        key, c = item
         nodes, edges = _items(c)
         fp = _fingerprint(nodes, edges)
         prev = old.get(key)
         if prev and prev.get("hash") == fp:
-            result[key] = prev
-            continue
+            return key, prev
         cells = place(nodes, edges, prev.get("cells") if prev else None)
-        result[key] = {"hash": fp, "cells": cells, "routes": route(nodes, edges, cells)}
+        return key, {"hash": fp, "cells": cells, "routes": route(nodes, edges, cells)}
+
+    with ThreadPoolExecutor() as pool:          # containers are independent
+        result: Dict[str, Any] = dict(pool.map(lay, _containers(graph)))
     LAYOUT_FILE.write_text(json.dumps({"version": LAYOUT_VERSION, "containers": result}, ensure_ascii=False) + "\n",
                            encoding="utf-8")
     return result

@@ -101,7 +101,7 @@ def op_export_ui(out_path: str = "") -> str:
     if _layout.available():
         payload["layouts"] = _layout.compute(graph)
     else:
-        note = "\n未安装 numpy：看板沿用浏览器内的泳道布局。pip install numpy 后重新导出可得到全局优化布局。"
+        note = "\n未安装 numpy / numba：看板沿用浏览器内的泳道布局。pip install numpy numba 后重新导出可得到全局优化布局。"
     data = (
         json.dumps(payload, ensure_ascii=False)
         .replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")

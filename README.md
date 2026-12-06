@@ -98,7 +98,7 @@ flowchart LR
 
 画布支持拖拽平移、⌘/Ctrl + 滚轮缩放、`F` 适配视图；`/` 搜索节点，`←` `→` 沿连线走到上下游，`↑` `↓` 在同一阶段内切换，`Esc` 取消选择。选中节点后地址栏会带上 `#节点ID`，可以直接分享到某个节点（例如 [`#categorize`](docs/examples/expense-tracker-dashboard.html#categorize)）。工具栏可隐藏储备区、切换亮/暗主题（默认跟随系统）。看板是 `graph.json` 的只读快照，图变更后重新执行 `export-ui` 即可。
 
-装了 numpy 时，`export-ui` 用全局优化在格子上摆放节点（交叉、穿框、阶段混入、逆向线一起计分），连线走直角通道；格位存进 `.arch/layout.json`，图只改了一部分时从上次的格位出发，没动的节点基本不挪。没有 numpy 时看板退回浏览器内的泳道布局。
+装了 numpy 和 numba 时，`export-ui` 用全局优化在格子上摆放节点（交叉、穿框、阶段混入、逆向线一起计分），连线走直角通道；格位存进 `.arch/layout.json`，图只改了一部分时从上次的格位出发，没动的节点基本不挪。打分和搜索由 numba 编译执行，各子系统并行计算，几十个节点的图首次导出在一秒内（第一次运行要先编译，约 2 秒，之后读缓存）。没有 numpy 或 numba 时看板退回浏览器内的泳道布局。
 
 <details>
 <summary>复现这张图的完整命令（15 步推演）</summary>
@@ -187,7 +187,7 @@ arch export-ui   # → .arch/dashboard.html
 
 ## 📂 项目结构
 
-本项目保持**零第三方 Python 依赖（Zero External Dependencies）**，使用标准库即开即用；numpy 只在 `export-ui` 计算全局布局时可选使用：
+本项目保持**零第三方 Python 依赖（Zero External Dependencies）**，使用标准库即开即用；numpy 和 numba 只在 `export-ui` 计算全局布局时可选使用：
 
 ```text
 arch-grower/
@@ -208,7 +208,7 @@ arch-grower/
 │       ├── fold_ops.py      # fold / unfold
 │       ├── record_ops.py    # verify、待办项、rescope、legacy、config、ground
 │       ├── dashboard.py     # export-ui 看板导出
-│       └── layout.py        # 看板全局布局：格子摆放 + 直角走线（可选 numpy，结果存 .arch/layout.json）
+│       └── layout.py        # 看板全局布局：格子摆放 + 直角走线（可选 numpy + numba，结果存 .arch/layout.json）
 ├── tests/
 │   └── test_arch_cli.py     # 标准库 unittest 回归测试：uv run --no-project python -m unittest discover -s tests
 ├── docs/
