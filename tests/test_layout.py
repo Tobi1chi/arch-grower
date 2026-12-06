@@ -17,7 +17,7 @@ def edge(a, b, kind="primary"):
     return {"from": a, "to": b, "kind": kind}
 
 
-@unittest.skipUnless(layout.available(), "numpy not installed")
+@unittest.skipUnless(layout.available(), "numpy or numba not installed")
 class LayoutTest(unittest.TestCase):
     def setUp(self):
         self.nodes = [node(x, "a" if x in "pq" else "b") for x in "pqrst"]
